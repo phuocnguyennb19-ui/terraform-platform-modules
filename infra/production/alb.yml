@@ -1,0 +1,13 @@
+# ALB: load balancer shared by every application of the environment.
+alb:
+  enabled: true
+  name: prod-corenet-alb         # security group prod-corenet-alb-sg
+  internal: false               # internet-facing: HTTPS :443, HTTP :80 only redirects
+  # Replace with the ACM certificate that covers the hostnames of every application.
+  certificate_arn: arn:aws:acm:ap-southeast-1:333333333333:certificate/00000000-0000-0000-0000-000000000000
+  ingress_cidr_blocks: null     # null: 0.0.0.0/0
+  ssl_policy: ELBSecurityPolicy-TLS13-1-2-Res-2021-06
+  create_default_listeners: true # 404 unless a rule of an application matches
+  idle_timeout: 60
+  access_logs_bucket: alb-logs  # key in s3.yml
+  web_acl_arn: null             # waf.yml creates the web ACL

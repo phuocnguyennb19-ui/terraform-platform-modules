@@ -1,0 +1,13 @@
+# S3: access logs of the ALB, prod-corenet-alb-logs-apse1-<account>-s3.
+s3_buckets:
+  alb-logs: {}
+
+item_defaults:
+  s3_bucket:
+    versioning: false
+    use_kms: false              # ELB cannot write to a bucket with a KMS key: SSE-S3
+    noncurrent_version_expiration_days: 30
+    abort_incomplete_multipart_upload_days: 7
+    attach_lb_log_delivery_policy: true
+    object_lock_enabled: false
+    expiration_days: 365

@@ -1,0 +1,506 @@
+# Application values: EVERY value of the infrastructure lives in this file.
+# The Terraform modules (pulled by git ref, see infra/<env>/main.tf) hold logic only.
+#
+# Resolution, last wins:
+#   1. the top level of this file (shared by every environment; must be complete)
+#   2. environments.<env>
+# Sections merge one level deep: a key set under environments.<env> replaces the whole value of
+# that key (a list or map is replaced, not merged). Every item of a collection (security_groups,
+# ecs_services, ...) is merged over its template in item_defaults. A key that the top level does
+# not define is rejected at plan, so typos fail instead of being ignored.
+#
+# YAML 1.1 note: quote versions ("1.34", "17") and the words yes/no/on/off/y/n when they
+# are strings, otherwise they become numbers or booleans.
+# Committed: never put secret values here (reference Secrets Manager / SSM ARNs instead).
+
+project: myapp
+owner: platform-team
+region: ap-southeast-1
+
+global:
+  cost_center: engineering
+  data_classification: internal # public | internal | confidential | restricted
+  repository: null              # Repository tag; null omits it
+  tags: {}                      # extra tags; standard tag keys cannot be overridden
+  permissions_boundary_arn: null
+  log_retention_days: 30        # CloudWatch retention for every log group the stack creates
+  deletion_protection: false    # ALB, RDS, EKS, EC2 termination protection
+  force_destroy: false          # S3 force_destroy and ECR force_delete
+
+naming:
+  environment_short:
+    dev: dev
+    staging: stg
+    production: prod
+
+kms:
+  enabled: true
+  deletion_window_in_days: 30
+  rotation_period_in_days: 365
+  multi_region: false
+  key_administrators: []
+  allow_cloudwatch_logs: true
+  allow_fargate_ephemeral_storage: true
+
+vpc:
+  enabled: true
+  cidr: 10.0.0.0/16
+  az_count: 2
+  create_database_subnets: true  # database tier: required by RDS
+  create_intra_subnets: true     # intra tier: EKS control plane ENIs
+  enable_nat_gateway: true
+  single_nat_gateway: true
+  one_nat_gateway_per_az: false
+  enable_flow_log: true
+  flow_log_max_aggregation_interval: 60
+
+alb:
+  enabled: false
+  internal: true
+  certificate_arn: null         # required when internal is false
+  ingress_cidr_blocks: null     # null: VPC CIDR when internal, 0.0.0.0/0 when public
+  ssl_policy: ELBSecurityPolicy-TLS13-1-2-Res-2021-06
+  create_default_listeners: true
+  idle_timeout: 60
+  access_logs_bucket: null
+  web_acl_arn: null
+
+ecs:
+  enabled: false
+  container_insights: enabled   # disabled | enabled | enhanced
+  fargate_weight: 1
+  fargate_spot_weight: 0
+  fargate_base: 1
+
+eks:
+  enabled: false
+  kubernetes_version: "1.34"
+  endpoint_public_access: false
+  endpoint_public_access_cidrs: []
+  enabled_log_types: [api, audit, authenticator]
+  # IAM ignores thumbprints for EKS issuers; this is the commonly used EKS issuer root CA thumbprint.
+  oidc_thumbprints: [9e99a48a9960b14926bb7f3b02e22da2b0ab7280]
+  cluster_creator_admin: true
+
+cloudwatch:
+  alarm_actions: []             # SNS topic ARNs for alarms that do not set their own
+  evaluation_periods: 3
+
+# Collections: items shared by every environment. Environment items are added under environments.<env>.
+security_groups: {}
+alb_listeners: {}               # terraform-aws-modules/alb listener shape
+alb_target_groups: {}           # terraform-aws-modules/alb target group shape
+ec2_instances: {}
+ecs_services: {}
+eks_node_groups: {}
+eks_access_entries: {}          # terraform-aws-modules/eks access entry shape
+eks_addons:                     # terraform-aws-modules/eks addon shape
+  coredns: {}
+  kube-proxy: {}
+  vpc-cni:
+    before_compute: true
+  eks-pod-identity-agent:
+    before_compute: true
+rds_instances: {}
+s3_buckets: {}
+ecr_repositories: {}
+iam_roles: {}
+lambda_functions: {}
+log_groups: {}
+metric_alarms: {}
+
+# Template for each item of the collection named in the comment.
+item_defaults:
+  security_group: # security_groups
+    description: null
+    allow_all_egress: false
+    allow_public_ingress: false  # true is required for 0.0.0.0/0 or ::/0 ingress
+    ingress_rules: {}
+    egress_rules: {}
+
+  security_group_rule: # each entry of security_groups.<key>.ingress_rules / egress_rules
+    description: null            # required
+    from_port: null
+    to_port: null
+    ip_protocol: tcp
+    cidr_ipv4: null
+    cidr_ipv6: null
+    prefix_list_id: null
+    referenced_security_group_id: null
+
+  ec2_instance: # ec2_instances
+    instance_type: t3.micro
+    ami_id: null                 # null: latest Amazon Linux 2023
+    subnet_index: 0
+    security_group_keys: []
+    associate_public_ip_address: false
+    root_volume_size: 20
+    user_data: null
+    iam_role_policies: {}
+    expose_via_alb: false
+    target_port: 80
+    alb_path_patterns: ["/*"]
+    alb_host_headers: null
+    alb_priority: null           # null: 500 + 10 * position in sorted instance keys
+    deregistration_delay: 30
+    health_check_path: /
+    health_check_matcher: 200-399
+    health_check_interval: 30
+    health_check_timeout: 5
+    healthy_threshold: 3
+    unhealthy_threshold: 3
+
+  ecs_service: # ecs_services (task definition + service)
+    image: null                  # required; pinned tag or digest
+    container_port: 8080
+    cpu: 256
+    memory: 512
+    cpu_architecture: X86_64
+    command: null
+    environment: {}
+    secrets: {}                  # NAME: Secrets Manager or SSM parameter ARN
+    health_check_command: null
+    readonly_root_filesystem: true
+    writable_paths: []           # paths on an ephemeral task volume, e.g. [/tmp]
+    user: "1000:1000"
+    enable_execute_command: false
+    task_role_policy_arns: {}
+    desired_count: 1
+    min_capacity: 1
+    max_capacity: 2
+    health_check_grace_period_seconds: 60
+    security_group_keys: []
+    allowed_security_group_keys: []
+    expose_via_alb: false
+    alb_path_patterns: ["/*"]
+    alb_host_headers: null
+    alb_priority: null           # null: 100 + 10 * position in sorted service keys
+    deregistration_delay: 30
+    health_check_path: /health
+    health_check_matcher: 200-399
+    health_check_interval: 30
+    health_check_timeout: 5
+    healthy_threshold: 3
+    unhealthy_threshold: 3
+
+  eks_node_group: # eks_node_groups
+    instance_types: [t3.medium]
+    capacity_type: ON_DEMAND
+    ami_type: AL2023_x86_64_STANDARD
+    min_size: 1
+    max_size: 3
+    desired_size: 2
+    disk_size: 50
+
+  rds_instance: # rds_instances
+    engine: postgres             # postgres | mysql
+    engine_version: "17"
+    instance_class: db.t4g.micro
+    allocated_storage: 20
+    max_allocated_storage: 100
+    db_name: app
+    username: dbadmin
+    multi_az: false
+    backup_retention_period: 7
+    skip_final_snapshot: false
+    performance_insights_enabled: false
+    performance_insights_retention_period: 7
+    monitoring_interval: 0
+    ca_cert_identifier: rds-ca-rsa2048-g1
+    backup_window: "03:00-04:00"
+    maintenance_window: "Sun:04:30-Sun:05:30"
+    allowed_security_group_keys: []
+    allowed_cidr_blocks: []
+
+  s3_bucket: # s3_buckets
+    versioning: true
+    use_kms: true
+    noncurrent_version_expiration_days: 30
+    abort_incomplete_multipart_upload_days: 7
+    attach_lb_log_delivery_policy: false
+    object_lock_enabled: false
+
+  ecr_repository: # ecr_repositories
+    untagged_expiry_days: 14
+    keep_tagged_images: 100
+    read_access_arns: []
+    read_write_access_arns: []
+
+  iam_role: # iam_roles
+    description: null
+    path: /
+    max_session_duration: 3600
+    trusted_services: []
+    trusted_role_arns: []
+    github_oidc_subjects: []
+    managed_policy_arns: {}
+    inline_policy_json: null
+    create_instance_profile: false
+
+  lambda_function: # lambda_functions
+    description: null
+    runtime: python3.13
+    handler: index.handler
+    architectures: [arm64]
+    source_path: null            # exactly one of source_path, local_existing_package, image_uri
+    local_existing_package: null
+    image_uri: null
+    memory_size: 256
+    timeout: 30
+    reserved_concurrent_executions: -1
+    environment_variables: {}
+    in_vpc: false
+    security_group_keys: []
+    policy_json: null
+
+  log_group: # log_groups
+    retention_in_days: null      # null: global.log_retention_days
+    log_group_class: STANDARD
+
+  metric_alarm: # metric_alarms
+    description: null            # required
+    namespace: null              # required
+    metric_name: null            # required
+    comparison_operator: null    # required
+    threshold: null              # required
+    statistic: Average
+    period: 300
+    evaluation_periods: null     # null: cloudwatch.evaluation_periods
+    datapoints_to_alarm: null
+    dimensions: {}
+    treat_missing_data: missing
+    alarm_actions: null          # null: cloudwatch.alarm_actions
+    ok_actions: null
+
+environments:
+  dev:
+    aws_account_id: "111111111111" # replace with the dev account ID
+    global:
+      force_destroy: true
+    kms:
+      deletion_window_in_days: 7
+    vpc:
+      cidr: 10.10.0.0/16
+    ecs:
+      enabled: true
+      fargate_spot_weight: 4
+    item_defaults:
+      rds_instance:
+        backup_retention_period: 1
+        skip_final_snapshot: true
+      ecr_repository:
+        untagged_expiry_days: 7
+        keep_tagged_images: 30
+      eks_node_group:
+        capacity_type: SPOT
+    security_groups:
+      app:
+        description: Application tier
+        egress_rules:
+          https:
+            description: HTTPS to AWS APIs and external services
+            from_port: 443
+            to_port: 443
+            cidr_ipv4: 0.0.0.0/0
+          vpc:
+            description: Any port inside the VPC (databases, internal services)
+            ip_protocol: "-1"
+            cidr_ipv4: 10.10.0.0/16
+        ingress_rules:
+          http-from-vpc:
+            description: App port from inside the VPC
+            from_port: 8080
+            to_port: 8080
+            cidr_ipv4: 10.10.0.0/16
+    # One block per service: task definition + service (+ ALB exposure); the cluster is shared.
+    ecs_services:
+      api:
+        # Built and pushed by CI to the ECR repository below; pin a version tag or digest.
+        image: 111111111111.dkr.ecr.ap-southeast-1.amazonaws.com/dev-myapp-api-ecr:1.0.0
+        container_port: 8080
+        cpu: 512
+        memory: 1024
+        security_group_keys: [app] # lets the task reach RDS (rds_instances.main allows "app")
+        environment:
+          APP_ENV: dev
+        health_check_path: /health
+    rds_instances:
+      main:
+        allowed_security_group_keys: [app]
+    s3_buckets:
+      artifacts: {}
+    ecr_repositories:
+      api: {}
+
+  staging:
+    aws_account_id: "222222222222" # replace with the staging account ID
+    global:
+      log_retention_days: 90
+      deletion_protection: true
+    kms:
+      deletion_window_in_days: 14
+    vpc:
+      cidr: 10.20.0.0/16
+    alb:
+      enabled: true
+      internal: true
+    ecs:
+      enabled: true
+      fargate_spot_weight: 1
+    item_defaults:
+      ec2_instance:
+        instance_type: t3.small
+      ecs_service:
+        desired_count: 2
+        min_capacity: 2
+        max_capacity: 4
+      eks_node_group:
+        instance_types: [m6i.large]
+        min_size: 2
+        max_size: 4
+      rds_instance:
+        instance_class: db.t4g.small
+        performance_insights_enabled: true
+        monitoring_interval: 60
+      s3_bucket:
+        noncurrent_version_expiration_days: 60
+      ecr_repository:
+        keep_tagged_images: 50
+    security_groups:
+      app:
+        description: Application tier
+        egress_rules:
+          https:
+            description: HTTPS to AWS APIs and external services
+            from_port: 443
+            to_port: 443
+            cidr_ipv4: 0.0.0.0/0
+          vpc:
+            description: Any port inside the VPC (databases, internal services)
+            ip_protocol: "-1"
+            cidr_ipv4: 10.20.0.0/16
+        ingress_rules:
+          http-from-vpc:
+            description: App port from inside the VPC
+            from_port: 8080
+            to_port: 8080
+            cidr_ipv4: 10.20.0.0/16
+    # One block per service: task definition + service (+ ALB exposure); the cluster is shared.
+    ecs_services:
+      api:
+        # Built and pushed by CI to the ECR repository below; pin a version tag or digest.
+        image: 222222222222.dkr.ecr.ap-southeast-1.amazonaws.com/stg-myapp-api-ecr:1.0.0
+        container_port: 8080
+        cpu: 512
+        memory: 1024
+        security_group_keys: [app] # lets the task reach RDS (rds_instances.main allows "app")
+        environment:
+          APP_ENV: staging
+        health_check_path: /health
+        expose_via_alb: true
+    rds_instances:
+      main:
+        allowed_security_group_keys: [app]
+    s3_buckets:
+      artifacts: {}
+    ecr_repositories:
+      api: {}
+
+  production:
+    aws_account_id: "333333333333" # replace with the production account ID
+    global:
+      data_classification: confidential
+      log_retention_days: 365
+      deletion_protection: true
+    vpc:
+      cidr: 10.30.0.0/16
+      az_count: 3
+      single_nat_gateway: false
+      one_nat_gateway_per_az: true
+    alb:
+      enabled: true
+      internal: false
+      # Internet-facing ALBs must terminate TLS; replace with the real ACM certificate ARN.
+      certificate_arn: arn:aws:acm:ap-southeast-1:333333333333:certificate/00000000-0000-0000-0000-000000000000
+    ecs:
+      enabled: true
+      container_insights: enhanced
+    eks:
+      enabled: true
+      kubernetes_version: "1.34"
+      enabled_log_types: [api, audit, authenticator, controllerManager, scheduler]
+      cluster_creator_admin: false
+    cloudwatch:
+      evaluation_periods: 2
+    item_defaults:
+      ec2_instance:
+        instance_type: m6i.large
+      ecs_service:
+        desired_count: 3
+        min_capacity: 3
+        max_capacity: 10
+      eks_node_group:
+        instance_types: [m6i.large]
+        min_size: 3
+        max_size: 6
+        desired_size: 3
+      rds_instance:
+        instance_class: db.m7g.large
+        multi_az: true
+        backup_retention_period: 30
+        performance_insights_enabled: true
+        monitoring_interval: 30
+      s3_bucket:
+        noncurrent_version_expiration_days: 90
+    security_groups:
+      app:
+        description: Application tier
+        egress_rules:
+          https:
+            description: HTTPS to AWS APIs and external services
+            from_port: 443
+            to_port: 443
+            cidr_ipv4: 0.0.0.0/0
+          vpc:
+            description: Any port inside the VPC (databases, internal services)
+            ip_protocol: "-1"
+            cidr_ipv4: 10.30.0.0/16
+        ingress_rules:
+          http-from-vpc:
+            description: App port from inside the VPC
+            from_port: 8080
+            to_port: 8080
+            cidr_ipv4: 10.30.0.0/16
+    # One block per service: task definition + service (+ ALB exposure); the cluster is shared.
+    ecs_services:
+      api:
+        # Built and pushed by CI to the ECR repository below; pin a version tag or digest.
+        image: 333333333333.dkr.ecr.ap-southeast-1.amazonaws.com/prod-myapp-api-ecr:1.0.0
+        container_port: 8080
+        cpu: 512
+        memory: 1024
+        security_group_keys: [app] # lets the task reach RDS (rds_instances.main allows "app")
+        environment:
+          APP_ENV: production
+        health_check_path: /health
+        expose_via_alb: true
+    eks_node_groups:
+      default: {} # sized by environments.production.item_defaults.eks_node_group
+    eks_access_entries:
+      platform-admins:
+        # replace with the SSO role that administers the cluster
+        principal_arn: arn:aws:iam::333333333333:role/platform-admin
+        policy_associations:
+          admin:
+            policy_arn: arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy
+            access_scope:
+              type: cluster
+    rds_instances:
+      main:
+        allowed_security_group_keys: [app]
+    s3_buckets:
+      artifacts: {}
+    ecr_repositories:
+      api: {}
+    log_groups:
+      app: {}

@@ -1,0 +1,174 @@
+# Network values (template): EVERY value of this network lives in this file.
+# The module (modules/network, pulled by git ref, see main.tf) holds logic only.
+#
+# One folder = one network. For another environment, account or region, copy the folder and edit
+# this file (at least environment, aws_account_id, backend.key, vpc.cidr and the subnets).
+# The file must hold every key of the schema and nothing else, so a missing key or a typo fails at
+# plan. Groups, rules and NACL rules are merged over their template in item_defaults.
+#
+# YAML 1.1 note: quote account IDs and the words yes/no/on/off/y/n when they are strings.
+# Committed: never put secret values here.
+
+project: corenet
+environment: production       # dev | staging | production: Environment tag and naming.environment_short
+owner: platform-team
+region: ap-southeast-1
+aws_account_id: "000000000000" # AWS emulator account; the real account ID when provider.endpoint is null
+
+# Remote state in S3, locked in S3 as well (use_lockfile: a <key>.tflock object, Terraform >= 1.11;
+# no DynamoDB table). A backend block cannot read this file, so ../backend.sh renders this section
+# into backend.tf (then a plain `terraform init`); the plan fails if backend.tf is stale.
+# The bucket (versioning, encryption, public access block) exists before the stack.
+# Connection settings (endpoint, credentials) come from the provider section below.
+backend:
+  bucket: corenet-tfstate-000000000000
+  key: network/production/terraform.tfstate
+  region: ap-southeast-1
+  encrypt: true
+  use_lockfile: true
+
+# Where Terraform connects (provider and S3 backend alike; ../backend.sh copies it into backend.tf).
+# Local AWS emulator (AWS/Emulator). For real AWS: endpoint null, the other keys null (or a profile),
+# and the real account ID above.
+provider:
+  endpoint: https://127.0.0.1:9297
+  profile: default
+  shared_config_files: [~/.aws/emulator/9297/config]
+  shared_credentials_files: [~/.aws/emulator/9297/emulator_credentials]
+  custom_ca_bundle: ~/.aws/emulator/9297/ca.pem
+
+global:
+  cost_center: platform
+  data_classification: internal # public | internal | confidential | restricted
+  repository: null              # Repository tag; null omits it
+  tags: {}                      # extra tags; standard tag keys cannot be overridden
+
+naming:
+  environment_short: prod       # names: prod-corenet-<options>-<service>
+
+kms:
+  deletion_window_in_days: 30
+  rotation_period_in_days: 365
+  multi_region: false
+  key_administrators: []        # IAM ARNs, in addition to the account root
+
+# CIDR plan: 10.10.0.0/16 across 3 AZs (ap-southeast-1a/b/c), one subnet per AZ per tier.
+#   public   /24 at 10.10.0-2     ALB, NAT gateways (one per AZ)
+#   database /24 at 10.10.8-10    no internet route; reachable only from the private tier
+#   intra    /24 at 10.10.16-18   no internet route; gateway endpoints only
+#   private  /19 at 10.10.32-127  application workloads; egress through the NAT gateway of their own AZ
+# The rest of the /16 stays free for new tiers.
+vpc:
+  cidr: 10.10.0.0/16
+  azs: [ap-southeast-1a, ap-southeast-1b, ap-southeast-1c]
+  public_subnets: [10.10.0.0/24, 10.10.1.0/24, 10.10.2.0/24]
+  database_subnets: [10.10.8.0/24, 10.10.9.0/24, 10.10.10.0/24]
+  intra_subnets: [10.10.16.0/24, 10.10.17.0/24, 10.10.18.0/24]
+  private_subnets: [10.10.32.0/19, 10.10.64.0/19, 10.10.96.0/19]
+  single_nat_gateway: false     # one NAT gateway per AZ; each private route table uses its own AZ's NAT
+  enable_eks_subnet_tags: true  # kubernetes.io/role/elb and internal-elb on public / private subnets
+  flow_log_retention_in_days: 365
+  flow_log_max_aggregation_interval: 60
+  flow_log_skip_destroy: true   # destroy keeps the flow log group and its logs (audit trail)
+
+vpc_endpoints:
+  gateway: [s3, dynamodb]       # free; attached to the private, database and intra route tables
+  # In the private subnets of all 3 AZs, private DNS on. ECR (api + dkr), CloudWatch Logs, KMS, SSM
+  # (ssm, ssmmessages, ec2messages), plus sts (IRSA / role assumption) and secretsmanager.
+  interface: [ecr.api, ecr.dkr, sts, logs, kms, secretsmanager, ssm, ssmmessages, ec2messages]
+  interface_security_group: vpce
+
+################################################################################
+# NACLs: stateless, coarse guard per tier. Security groups do the fine-grained filtering.
+# cidr: a literal CIDR, or a symbol: internet (0.0.0.0/0), vpc, public, private, database.
+# A tier symbol becomes one rule per subnet, numbered rule_number, rule_number + 1, ...
+# Return traffic must be allowed explicitly (ephemeral ports 1024-65535).
+################################################################################
+nacl:
+  public:                       # ALB and NAT gateways
+    inbound:
+      https: { rule_number: 100, from_port: 443, to_port: 443, cidr: internet }
+      http: { rule_number: 110, from_port: 80, to_port: 80, cidr: internet } # ALB redirects to HTTPS
+      path-mtu: { rule_number: 120, protocol: icmp, from_port: 0, to_port: 0, icmp_type: 3, icmp_code: 4, cidr: internet }
+      vpc: { rule_number: 200, protocol: "-1", from_port: 0, to_port: 0, cidr: vpc } # NAT traffic from private subnets
+      ephemeral: { rule_number: 300, from_port: 1024, to_port: 65535, cidr: internet } # replies to NAT egress
+    outbound:
+      vpc: { rule_number: 100, protocol: "-1", from_port: 0, to_port: 0, cidr: vpc } # ALB to targets
+      https: { rule_number: 200, from_port: 443, to_port: 443, cidr: internet } # NAT egress
+      ephemeral: { rule_number: 300, from_port: 1024, to_port: 65535, cidr: internet } # replies to clients
+  private:                      # workloads: ECS, EKS nodes, EC2, interface endpoints
+    inbound:
+      vpc: { rule_number: 100, protocol: "-1", from_port: 0, to_port: 0, cidr: vpc }
+      ephemeral: { rule_number: 200, from_port: 1024, to_port: 65535, cidr: internet } # replies via NAT
+    outbound:
+      vpc: { rule_number: 100, protocol: "-1", from_port: 0, to_port: 0, cidr: vpc }
+      https: { rule_number: 200, from_port: 443, to_port: 443, cidr: internet } # AWS APIs, registries
+  database:                     # no internet route; reachable only from the private tier
+    inbound:
+      postgres: { rule_number: 100, from_port: 5432, to_port: 5432, cidr: private }
+      tier: { rule_number: 200, protocol: "-1", from_port: 0, to_port: 0, cidr: database } # replication
+    outbound:
+      replies: { rule_number: 100, from_port: 1024, to_port: 65535, cidr: private }
+      tier: { rule_number: 200, protocol: "-1", from_port: 0, to_port: 0, cidr: database }
+  intra:                        # no internet route: EKS control plane ENIs, Lambda, internal-only workloads
+    inbound:
+      vpc: { rule_number: 100, protocol: "-1", from_port: 0, to_port: 0, cidr: vpc }
+      ephemeral: { rule_number: 200, from_port: 1024, to_port: 65535, cidr: internet } # replies from S3/DynamoDB gateway endpoints
+    outbound:
+      vpc: { rule_number: 100, protocol: "-1", from_port: 0, to_port: 0, cidr: vpc }
+      https: { rule_number: 200, from_port: 443, to_port: 443, cidr: internet } # only gateway endpoints are routable
+
+################################################################################
+# Security groups: name <prefix>-<key>-sg. A rule sets exactly one source/destination:
+# cidr_ipv4 (literal or "vpc"), cidr_ipv6, or security_group (a key below, or "self").
+# Ingress from 0.0.0.0/0 or ::/0 fails the plan unless allow_public_ingress is true.
+################################################################################
+security_groups:
+  alb:
+    description: Internet-facing load balancer
+    allow_public_ingress: true
+    ingress_rules:
+      https: { description: HTTPS from the internet, from_port: 443, to_port: 443, cidr_ipv4: 0.0.0.0/0 }
+      http: { description: HTTP from the internet (redirect only), from_port: 80, to_port: 80, cidr_ipv4: 0.0.0.0/0 }
+    egress_rules:
+      app: { description: To application targets, from_port: 8080, to_port: 8080, security_group: app }
+  app:
+    description: Application workloads in the private subnets
+    ingress_rules:
+      alb: { description: From the load balancer, from_port: 8080, to_port: 8080, security_group: alb }
+    egress_rules:
+      https: { description: HTTPS to AWS APIs and registries, from_port: 443, to_port: 443, cidr_ipv4: 0.0.0.0/0 }
+      database: { description: PostgreSQL, from_port: 5432, to_port: 5432, security_group: database }
+  database:
+    description: Databases in the database subnets (no egress)
+    ingress_rules:
+      app: { description: PostgreSQL from the application, from_port: 5432, to_port: 5432, security_group: app }
+  vpce:
+    description: Interface VPC endpoints
+    ingress_rules:
+      app: { description: HTTPS from application workloads, from_port: 443, to_port: 443, security_group: app } # least privilege: not the whole VPC
+
+# Templates: every key a group or rule can carry, with its value when the item leaves it out.
+item_defaults:
+  security_group:
+    description: null
+    allow_public_ingress: false
+    ingress_rules: {}
+    egress_rules: {}            # empty = no egress at all
+  security_group_rule:
+    description: null
+    ip_protocol: tcp
+    from_port: null
+    to_port: null
+    cidr_ipv4: null
+    cidr_ipv6: null
+    security_group: null
+  nacl_rule:
+    rule_number: null
+    action: allow
+    protocol: tcp
+    from_port: null
+    to_port: null
+    cidr: null
+    icmp_type: null
+    icmp_code: null

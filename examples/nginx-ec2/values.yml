@@ -1,0 +1,123 @@
+# nginx on EC2 behind a public ALB. EVERY value of this deployment lives in this file;
+# the Terraform modules (pulled by git ref, see main.tf) hold logic only.
+#
+# Traffic: client -> ALB :80 (301 to HTTPS) -> ALB :443 -> target group (instance) -> EC2 nginx :80
+#
+# Components: VPC (2 public + 2 private subnets, 1 NAT), security groups, ALB, target group, EC2 (+ IAM role).
+# Anything not written here is off: a section left out is disabled and a collection left out is empty.
+#
+# Resolution, last wins: the top level of this file, then environments.<env>.
+# YAML 1.1: quote versions and yes/no/on/off/y/n when they are strings.
+
+project: nginxdemo-ec2
+owner: platform-team
+region: ap-southeast-1
+
+global:
+  cost_center: engineering
+  data_classification: internal # public | internal | confidential | restricted
+  repository: null              # Repository tag; null omits it
+  tags: {}                      # extra tags; standard tag keys cannot be overridden
+  permissions_boundary_arn: null
+  log_retention_days: 30
+  deletion_protection: false    # ALB deletion protection, EC2 termination protection
+  force_destroy: false
+
+naming:
+  environment_short:
+    dev: dev
+
+vpc:
+  enabled: true
+  cidr: 10.0.0.0/16
+  az_count: 2                   # 2 public (ALB, NAT) + 2 private (instance) subnets
+  create_database_subnets: false
+  create_intra_subnets: false
+  enable_nat_gateway: true      # instance reaches package repositories and SSM through NAT
+  single_nat_gateway: true
+  one_nat_gateway_per_az: false
+  enable_flow_log: false
+  flow_log_max_aggregation_interval: 60
+
+alb:
+  enabled: true
+  internal: false               # internet-facing entry point: TLS is mandatory
+  certificate_arn: null         # set per environment
+  ingress_cidr_blocks: [0.0.0.0/0]
+  ssl_policy: ELBSecurityPolicy-TLS13-1-2-Res-2021-06
+  create_default_listeners: true # HTTP :80 -> 301 HTTPS, HTTPS :443 -> service rules
+  idle_timeout: 60
+  access_logs_bucket: null
+  web_acl_arn: null
+
+item_defaults:
+  security_group: # security_groups
+    description: null
+    allow_all_egress: false
+    allow_public_ingress: false  # true is required for 0.0.0.0/0 or ::/0 ingress
+    ingress_rules: {}
+    egress_rules: {}
+
+  security_group_rule: # each entry of security_groups.<key>.ingress_rules / egress_rules
+    description: null            # required
+    from_port: null
+    to_port: null
+    ip_protocol: tcp
+    cidr_ipv4: null
+    cidr_ipv6: null
+    prefix_list_id: null
+    referenced_security_group_id: null
+
+  ec2_instance: # ec2_instances
+    instance_type: t3.micro
+    ami_id: null                 # null: latest Amazon Linux 2023
+    subnet_index: 0
+    security_group_keys: []
+    associate_public_ip_address: false
+    root_volume_size: 20
+    user_data: null
+    iam_role_policies: {}
+    expose_via_alb: false
+    target_port: 80
+    alb_path_patterns: ["/*"]
+    alb_host_headers: null
+    alb_priority: null           # null: 500 + 10 * position in sorted instance keys
+    deregistration_delay: 30
+    health_check_path: /
+    health_check_matcher: 200-399
+    health_check_interval: 30
+    health_check_timeout: 5
+    healthy_threshold: 3
+    unhealthy_threshold: 3
+
+environments:
+  dev:
+    aws_account_id: "111111111111" # replace with the dev account ID
+    vpc:
+      cidr: 10.41.0.0/16
+    alb:
+      # Replace with the ACM certificate for the public hostname.
+      certificate_arn: arn:aws:acm:ap-southeast-1:111111111111:certificate/00000000-0000-0000-0000-000000000000
+
+    security_groups:
+      web:
+        description: nginx instance egress (package repositories, SSM)
+        egress_rules:
+          https:
+            description: HTTPS to AWS APIs, SSM and the Amazon Linux repositories
+            from_port: 443
+            to_port: 443
+            cidr_ipv4: 0.0.0.0/0
+
+    # Private subnet, no public IP, no SSH key (access via SSM).
+    # expose_via_alb adds an SG that admits the target port from the ALB SG only.
+    ec2_instances:
+      web:
+        security_group_keys: [web]
+        expose_via_alb: true
+        user_data: |
+          #!/bin/bash
+          set -euo pipefail
+          dnf -y upgrade --security
+          dnf -y install nginx
+          systemctl enable --now nginx

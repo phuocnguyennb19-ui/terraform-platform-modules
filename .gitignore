@@ -1,0 +1,14 @@
+# Local Terraform working directories and state
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+crash.*.log
+
+# Per-operator backend settings passed with -backend-config
+backend.hcl
+
+# Lock files are committed only for the application roots (examples/*)
+/.terraform.lock.hcl
+/modules/**/.terraform.lock.hcl

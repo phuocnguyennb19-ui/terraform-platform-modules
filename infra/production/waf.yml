@@ -1,0 +1,7 @@
+# WAF: web ACL of the public ALB. Blocks IPs over the limit, IPs with a bad reputation and known
+# exploit inputs. Blocked and counted requests go to the log group aws-waf-logs-prod-corenet-waf.
+waf:
+  enabled: true
+  name: prod-corenet-waf
+  rate_limit_per_5min: 2000     # per IP, over all applications; an office behind one NAT IP counts as one
+  common_rules_action: count    # count: only log; block once the log shows no false positives

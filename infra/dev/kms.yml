@@ -1,0 +1,10 @@
+# KMS: the key that encrypts the logs and the Fargate storage.
+kms:
+  enabled: true
+  name: dev-corenet-kms         # alias/dev-corenet-kms
+  deletion_window_in_days: 7
+  rotation_period_in_days: 365
+  multi_region: false
+  key_administrators: []
+  allow_cloudwatch_logs: true
+  allow_fargate_ephemeral_storage: true

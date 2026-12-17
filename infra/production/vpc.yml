@@ -1,0 +1,33 @@
+# VPC: network of the environment.
+# One subnet per AZ in every tier. Created along with the VPC and named after it:
+#   prod-corenet-igw, prod-corenet-<1a>-nat, prod-corenet-nat-<1a>-eip, prod-corenet-<tier>-rtb,
+#   prod-corenet-database-subnet-group, prod-corenet-default-sg|nacl|rtb
+# Exception: one private and database route table per AZ, prod-corenet-vpc-<private|db>-<az>.
+vpc:
+  enabled: true
+  name: prod-corenet-vpc
+  cidr: 10.30.0.0/16
+  subnets:
+    private:                    # ECS tasks; egress through NAT
+      prod-corenet-private-1a-subnet: { az: ap-southeast-1a, cidr: 10.30.0.0/20 }
+      prod-corenet-private-1b-subnet: { az: ap-southeast-1b, cidr: 10.30.16.0/20 }
+      prod-corenet-private-1c-subnet: { az: ap-southeast-1c, cidr: 10.30.32.0/20 }
+    public:                     # NAT gateways, internet-facing ALB
+      prod-corenet-public-1a-subnet: { az: ap-southeast-1a, cidr: 10.30.48.0/24 }
+      prod-corenet-public-1b-subnet: { az: ap-southeast-1b, cidr: 10.30.49.0/24 }
+      prod-corenet-public-1c-subnet: { az: ap-southeast-1c, cidr: 10.30.50.0/24 }
+    database:                   # RDS; no internet route
+      prod-corenet-database-1a-subnet: { az: ap-southeast-1a, cidr: 10.30.64.0/24 }
+      prod-corenet-database-1b-subnet: { az: ap-southeast-1b, cidr: 10.30.65.0/24 }
+      prod-corenet-database-1c-subnet: { az: ap-southeast-1c, cidr: 10.30.66.0/24 }
+    intra:                      # EKS control plane, if it is added later
+      prod-corenet-intra-1a-subnet: { az: ap-southeast-1a, cidr: 10.30.80.0/24 }
+      prod-corenet-intra-1b-subnet: { az: ap-southeast-1b, cidr: 10.30.81.0/24 }
+      prod-corenet-intra-1c-subnet: { az: ap-southeast-1c, cidr: 10.30.82.0/24 }
+  create_database_subnets: true
+  create_intra_subnets: true
+  enable_nat_gateway: true
+  single_nat_gateway: false
+  one_nat_gateway_per_az: true  # losing one AZ does not cut the others' egress
+  enable_flow_log: true
+  flow_log_max_aggregation_interval: 60

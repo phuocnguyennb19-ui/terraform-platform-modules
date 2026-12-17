@@ -1,0 +1,399 @@
+# CI/CD of this repository: the module, the shared infrastructure (infra/<env>) and the examples/infra roots.
+#
+#   merge request   lint, terraform test, build + trivy scan of changed images, plan of what changed
+#   default branch  same, plus manual apply of the reviewed plan file (protected environments)
+#   tag vX.Y.Z      version of the module for the applications (TF_MODULE_REF); build, scan, push of the images
+#
+# infra: one state per environment. Every apply is manual; staging waits for dev and production for staging
+# when one change touches them all.
+# Images: tag vX.Y.Z -> images X.Y.Z in ECR (tags are IMMUTABLE) -> MR that sets ecr/<repo>:X.Y.Z in
+# examples/infra/ecs/values.yml -> plan -> merge -> manual apply:ecs.
+#
+# AWS access is GitLab OIDC only, no stored keys. CI/CD variables, scoped per environment:
+#   infra-<env>-plan, infra-<env>   AWS_ROLE_ARN (read-only + .tflock objects / deploy) and TF_STATE_BUCKET
+#   network-production[-plan], ecs-production[-plan]   AWS_ROLE_ARN, same split
+#   ecr-production                  AWS_ROLE_ARN, push to the image repositories, protected tags only
+# Protect infra-staging, infra-production, network-production and ecs-production, with approvers.
+#
+# The examples/infra roots need provider.endpoint: null in values.yml (the local emulator is for laptops);
+# their jobs check this first. Do not apply examples/infra/network in the account of infra/production:
+# both create prod-corenet-vpc.
+#
+# Runner: build jobs use rootless BuildKit (no privileged Docker-in-Docker); the runner must allow
+# unconfined seccomp/AppArmor for them (Kubernetes executor: pod annotations, see README).
+
+include:
+  - local: ci/terraform.yml
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_OPEN_MERGE_REQUESTS == null
+  auto_cancel:
+    on_new_commit: interruptible
+
+stages: [lint, build, scan, release, plan, deploy]
+
+variables:
+  AWS_REGION: ap-southeast-1
+  DOCKER_DIR: examples/infra/ecs/docker
+  # <account>.dkr.ecr.ap-southeast-1.amazonaws.com/prod-corenet-web: ecr_repository_urls without -<image>-ecr
+  IMAGE_PREFIX: ""
+  # Set to "true" only on a manually started pipeline after the destruction in the plan was approved.
+  ALLOW_CRITICAL_CHANGES: "false"
+  # RUNNER_TAG (runner of the Terraform jobs) is a CI/CD variable of the GitLab project.
+  EXAMPLE_ROOTS: examples/infra/network examples/infra/ecs
+  TRIVY_CACHE_DIR: $CI_PROJECT_DIR/.trivycache
+
+default:
+  interruptible: true
+  retry:
+    max: 1
+    when: [runner_system_failure, stuck_or_timeout_failure]
+
+# ---------------------------------------------------------------- change sets
+.changes-network: &changes-network
+  - examples/infra/network/**/*
+  - examples/infra/backend.sh
+  - modules/{network,network-values,common,kms,security-group,vpc}/**/*
+
+.changes-ecs: &changes-ecs
+  - examples/infra/ecs/*.{tf,yml,hcl}
+  - examples/infra/backend.sh
+  - modules/{ecs-app,ecs-app-values,ecs,ecs-service,ecs-task-definition,alb,ecr,kms,common}/**/*
+
+.changes-docker: &changes-docker
+  - examples/infra/ecs/docker/**/*
+
+.changes-terraform: &changes-terraform
+  - "**/*.tf"
+  - "**/*.yml"
+  - "**/*.sh"
+  - "**/Dockerfile"
+  - .terraform.lock.hcl
+
+# ---------------------------------------------------------------- templates
+# Exchanges the job's GitLab ID token for AWS_ROLE_ARN: the AWS CLI reads
+# AWS_ROLE_ARN + AWS_WEB_IDENTITY_TOKEN_FILE itself. Used by image:push; the Terraform jobs have their own.
+.aws-oidc:
+  id_tokens:
+    AWS_ID_TOKEN:
+      aud: sts.amazonaws.com
+  variables:
+    AWS_WEB_IDENTITY_TOKEN_FILE: /tmp/gitlab-oidc-token
+    AWS_ROLE_SESSION_NAME: gitlab-$CI_PROJECT_ID-$CI_JOB_ID
+  script:
+    - test -n "${AWS_ROLE_ARN:-}" || { echo "AWS_ROLE_ARN is not set for this environment" >&2; exit 1; }
+    - printf '%s' "$AWS_ID_TOKEN" > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+
+# Runs before terraform init, from the repository root.
+.real-aws-only:
+  before_script:
+    - |
+      if ! grep -qE '^  endpoint: *(null|~)? *(#.*)?$' "$TF_ROOT/values.yml"; then
+        echo "$TF_ROOT/values.yml: provider.endpoint points at a local emulator; CI deploys to real AWS only (set provider: nulls)" >&2
+        exit 1
+      fi
+
+# ---------------------------------------------------------------- lint
+terraform:fmt:
+  stage: lint
+  extends: .terraform
+  script:
+    - terraform fmt -check -recursive -diff
+  rules:
+    - changes: *changes-terraform
+
+# No backend and no AWS credentials.
+terraform:validate:
+  stage: lint
+  extends: .terraform
+  script:
+    - |
+      set -eu
+      for root in . infra $EXAMPLE_ROOTS; do
+        echo "== $root"
+        terraform -chdir="$root" init -backend=false
+        terraform -chdir="$root" validate
+      done
+    - for root in $EXAMPLE_ROOTS; do (cd "$root" && ../backend.sh --check) || exit 1; done
+  rules:
+    - changes: *changes-terraform
+
+# Plans of the module and of infra/<env> against a mocked AWS provider.
+terraform:test:
+  stage: lint
+  extends: .terraform
+  script:
+    - terraform init -backend=false
+    - terraform test
+  rules:
+    - if: $CI_COMMIT_TAG
+    - changes: *changes-terraform
+
+# Only reports: public ALBs and open egress are findings here, and are intended.
+terraform:scan:
+  stage: lint
+  image:
+    name: aquasec/trivy:0.77.0
+    entrypoint: [""]
+  script:
+    - trivy config --severity HIGH,CRITICAL --skip-dirs "**/.terraform" .
+  rules:
+    - changes: *changes-terraform
+
+# examples/template/*.values.yml against their module schemas; no provider, no AWS credentials.
+terraform:templates:
+  stage: lint
+  extends: .terraform
+  tags: ["$RUNNER_TAG"]
+  script:
+    - terraform -chdir=examples/template/check init -backend=false
+    - terraform -chdir=examples/template/check plan -lock=false
+  rules:
+    - changes: *changes-terraform
+
+shellcheck:
+  stage: lint
+  image:
+    name: koalaman/shellcheck-alpine:v0.12.0
+  script:
+    - shellcheck examples/infra/backend.sh examples/infra/network/plan-guard.sh ci/plan-guard.sh "$DOCKER_DIR/build.sh"
+  rules:
+    - changes: ["**/*.sh"]
+
+hadolint:
+  stage: lint
+  image:
+    name: hadolint/hadolint:v2.16.1-alpine
+    entrypoint: [""]
+  script:
+    - for f in "$DOCKER_DIR"/*/Dockerfile; do echo "== $f"; hadolint "$f"; done
+  rules:
+    - changes: *changes-docker
+
+# ---------------------------------------------------------------- images
+.images:
+  parallel:
+    matrix:
+      - IMAGE: [nginx, nodejs, fluent-bit]
+  rules:
+    - if: $CI_COMMIT_TAG
+    - changes: *changes-docker
+
+image:build:
+  stage: build
+  extends: .images
+  image:
+    name: moby/buildkit:v0.35.1-rootless
+    entrypoint: [""]
+  variables:
+    BUILDKITD_FLAGS: --oci-worker-no-process-sandbox
+  script:
+    - >
+      buildctl-daemonless.sh build
+      --frontend dockerfile.v0
+      --local context="$DOCKER_DIR/$IMAGE" --local dockerfile="$DOCKER_DIR/$IMAGE"
+      --opt platform=linux/amd64
+      --opt label:org.opencontainers.image.revision="$CI_COMMIT_SHA"
+      --opt label:org.opencontainers.image.source="$CI_PROJECT_URL"
+      --output "type=docker,name=$IMAGE:$CI_COMMIT_SHORT_SHA,dest=image-$IMAGE.tar"
+  artifacts:
+    paths: ["image-$IMAGE.tar"]
+    expire_in: 1 day
+
+# Gate: no image with a fixable HIGH/CRITICAL vulnerability goes further. The full report (fixed and
+# unfixed) lands in the merge request through the container scanning report.
+image:scan:
+  stage: scan
+  extends: .images
+  image:
+    name: aquasec/trivy:0.77.0
+    entrypoint: [""]
+  needs: [image:build]
+  cache:
+    key: trivy-db
+    paths: [.trivycache]
+  script:
+    - trivy image --input "image-$IMAGE.tar" --scanners vuln --format template --template "@/contrib/gitlab.tpl" --output "gl-container-scanning-$IMAGE.json"
+    - trivy image --input "image-$IMAGE.tar" --scanners vuln --severity HIGH,CRITICAL
+    - trivy image --input "image-$IMAGE.tar" --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --quiet
+  artifacts:
+    when: always
+    reports:
+      container_scanning: gl-container-scanning-$IMAGE.json
+    expire_in: 30 days
+
+image:push:
+  stage: release
+  extends: .aws-oidc
+  image:
+    name: alpine:3.25.0
+  parallel:
+    matrix:
+      - IMAGE: [nginx, nodejs, fluent-bit]
+  needs: [image:build, image:scan]
+  environment:
+    name: ecr-production
+    action: prepare
+  script:
+    - apk add --no-cache aws-cli=~2 crane=~0 >/dev/null
+    - !reference [.aws-oidc, script]
+    - test -n "$IMAGE_PREFIX" || { echo "IMAGE_PREFIX is not set" >&2; exit 1; }
+    - tag="${CI_COMMIT_TAG#v}"
+    - registry="${IMAGE_PREFIX%%/*}"
+    - aws ecr get-login-password --region "$AWS_REGION" | crane auth login "$registry" -u AWS --password-stdin
+    # IMMUTABLE repository: pushing an existing tag fails instead of replacing the image.
+    - crane push "image-$IMAGE.tar" "$IMAGE_PREFIX-$IMAGE-ecr:$tag"
+    - echo "pushed $IMAGE_PREFIX-$IMAGE-ecr:$tag; reference it as ecr/$IMAGE:$tag in examples/infra/ecs/values.yml"
+  rules:
+    - if: $CI_COMMIT_TAG
+
+# ---------------------------------------------------------------- terraform plan / apply
+# The apply job uses the plan file of the same pipeline; a stale plan (state changed since) fails.
+
+.infra:
+  variables:
+    TF_ROOT: infra
+    TF_INIT_ARGS: -backend-config=bucket=$TF_STATE_BUCKET -backend-config=region=$AWS_REGION -backend-config=key=infra/$INFRA_ENV/terraform.tfstate
+    TF_PLAN_ARGS: -var=environment=$INFRA_ENV
+
+.infra-dev:
+  extends: .infra
+  variables:
+    INFRA_ENV: dev
+    TF_NAME: infra-dev
+
+.infra-staging:
+  extends: .infra
+  variables:
+    INFRA_ENV: staging
+    TF_NAME: infra-staging
+
+.infra-production:
+  extends: .infra
+  variables:
+    INFRA_ENV: production
+    TF_NAME: infra-production
+
+plan:infra-dev:
+  extends: [.tf_plan, .infra-dev]
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - changes: &changes-infra-dev
+        - infra/dev/**/*
+        - infra/*.tf
+        - infra/.terraform.lock.hcl
+        - "*.tf"
+        - modules/**/*
+
+plan:infra-staging:
+  extends: [.tf_plan, .infra-staging]
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - changes: &changes-infra-staging
+        - infra/staging/**/*
+        - infra/*.tf
+        - infra/.terraform.lock.hcl
+        - "*.tf"
+        - modules/**/*
+
+plan:infra-production:
+  extends: [.tf_plan, .infra-production]
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - changes: &changes-infra-production
+        - infra/production/**/*
+        - infra/*.tf
+        - infra/.terraform.lock.hcl
+        - "*.tf"
+        - modules/**/*
+
+apply:infra-dev:
+  extends: [.tf_apply, .infra-dev]
+  needs: ["plan:infra-dev"]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *changes-infra-dev
+      when: manual
+      allow_failure: false
+
+apply:infra-staging:
+  extends: [.tf_apply, .infra-staging]
+  needs:
+    - job: plan:infra-staging
+    - job: apply:infra-dev
+      optional: true
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *changes-infra-staging
+      when: manual
+      allow_failure: false
+
+apply:infra-production:
+  extends: [.tf_apply, .infra-production]
+  needs:
+    - job: plan:infra-production
+    - job: apply:infra-staging
+      optional: true
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *changes-infra-production
+      when: manual
+      allow_failure: false
+
+.network:
+  variables:
+    TF_NAME: network-production
+    TF_ROOT: examples/infra/network
+
+plan:network:
+  extends: [.tf_plan, .network]
+  before_script:
+    - !reference [.real-aws-only, before_script]
+    - !reference [.tf_aws, before_script]
+  script:
+    - !reference [.tf_plan, script]
+    # Also guards the log groups and VPC endpoints.
+    - bash "$TF_ROOT/plan-guard.sh" tfplan || [ "$ALLOW_CRITICAL_CHANGES" = "true" ]
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - changes: *changes-network
+
+apply:network:
+  extends: [.tf_apply, .network]
+  needs: ["plan:network"]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *changes-network
+      when: manual
+      allow_failure: false
+
+.ecs:
+  variables:
+    TF_NAME: ecs-production
+    TF_ROOT: examples/infra/ecs
+
+plan:ecs:
+  extends: [.tf_plan, .ecs]
+  before_script:
+    - !reference [.real-aws-only, before_script]
+    - !reference [.tf_aws, before_script]
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - changes: *changes-ecs
+
+apply:ecs:
+  extends: [.tf_apply, .ecs]
+  needs: ["plan:ecs"]
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *changes-ecs
+      when: manual
+      allow_failure: false

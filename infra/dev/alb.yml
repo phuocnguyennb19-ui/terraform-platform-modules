@@ -1,0 +1,12 @@
+# ALB: load balancer shared by every application of the environment.
+alb:
+  enabled: true
+  name: dev-corenet-alb         # security group dev-corenet-alb-sg
+  internal: true
+  certificate_arn: null         # null: HTTP :80 only, allowed for an internal ALB
+  ingress_cidr_blocks: null     # null: the VPC CIDR; add VPN or office CIDRs here
+  ssl_policy: ELBSecurityPolicy-TLS13-1-2-Res-2021-06
+  create_default_listeners: true # 404 unless a rule of an application matches
+  idle_timeout: 60
+  access_logs_bucket: null
+  web_acl_arn: null

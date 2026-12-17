@@ -1,0 +1,8 @@
+# ECS: cluster shared by every application of the environment.
+ecs:
+  enabled: true
+  name: prod-corenet-ecs
+  container_insights: enhanced  # disabled | enabled | enhanced
+  fargate_weight: 1
+  fargate_spot_weight: 0        # on-demand only
+  fargate_base: 1

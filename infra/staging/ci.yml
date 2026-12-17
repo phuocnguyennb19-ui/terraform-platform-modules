@@ -1,0 +1,14 @@
+# CI: what the GitLab pipelines of the applications may do in this account. Per application: the roles
+# /ci/stg-<project>-ci-plan|deploy|push-role, and the boundary /ci/stg-<project>-boundary-policy that
+# every role of the application must carry (global.permissions_boundary_arn in its value.yml).
+ci:
+  enabled: false                # true once the two values below are real
+  gitlab_url: https://gitlab.example.com # AWS must reach it over public HTTPS
+  state_bucket: stg-corenet-tfstate # bucket with the state of the applications
+
+# Key: project in value.yml. Enable ci before adding one.
+#   shop:
+#     gitlab_project_path: group/shop
+#     gitlab_project_id: 123
+#     refs: ["branch:stg", "branch:staging", "branch:staging-*"]
+ci_projects: {}

@@ -1,0 +1,5 @@
+# Only the files the Dockerfile copies.
+*
+!package.json
+!package-lock.json
+!src/

@@ -1,0 +1,76 @@
+# Hidden Terraform jobs of this repository; .gitlab-ci.yml sets roots, environments and rules.
+
+# bash and jq are for the scripts in ci/ and examples/infra/.
+.terraform:
+  image:
+    name: hashicorp/terraform:1.17.3
+    entrypoint: [""]
+  tags: ["$RUNNER_TAG"]
+  variables:
+    TF_IN_AUTOMATION: "true"
+    TF_INPUT: "false"
+    TF_PLUGIN_CACHE_DIR: $CI_PROJECT_DIR/.terraform.d/plugin-cache
+  cache:
+    key: terraform-plugins
+    paths: [.terraform.d/plugin-cache]
+  before_script:
+    - apk add --no-cache bash jq >/dev/null
+    - mkdir -p "$TF_PLUGIN_CACHE_DIR"
+
+# GitLab OIDC, no stored keys: Terraform and the S3 backend read AWS_ROLE_ARN and AWS_WEB_IDENTITY_TOKEN_FILE
+# themselves. TF_INIT_ARGS and TF_PLAN_ARGS are unquoted on purpose: they hold several arguments.
+.tf_aws:
+  extends: .terraform
+  interruptible: false   # a cancelled job can leave the state locked
+  resource_group: terraform-$TF_NAME
+  id_tokens:
+    AWS_ID_TOKEN:
+      aud: sts.amazonaws.com
+  variables:
+    AWS_WEB_IDENTITY_TOKEN_FILE: /tmp/gitlab-oidc-token
+    AWS_ROLE_SESSION_NAME: gitlab-$CI_PROJECT_ID-$CI_JOB_ID
+    TF_INIT_ARGS: ""
+    TF_PLAN_ARGS: ""
+  before_script:
+    - !reference [.terraform, before_script]
+    - |
+      set -eu
+      : "${AWS_ROLE_ARN:?AWS_ROLE_ARN is not set for environment $CI_ENVIRONMENT_NAME}"
+      (umask 077; printf '%s' "$AWS_ID_TOKEN" > "$AWS_WEB_IDENTITY_TOKEN_FILE")
+      terraform -chdir="$TF_ROOT" init $TF_INIT_ARGS
+
+# tfplan can hold sensitive values in clear text, hence artifacts:access.
+.tf_plan:
+  extends: .tf_aws
+  stage: plan
+  environment:
+    name: $TF_NAME-plan
+    action: prepare
+  script:
+    - |
+      set -eu
+      terraform -chdir="$TF_ROOT" plan -lock-timeout=5m $TF_PLAN_ARGS -out=tfplan
+      terraform -chdir="$TF_ROOT" show -no-color tfplan > "$TF_ROOT/plan.txt"
+      terraform -chdir="$TF_ROOT" show -json tfplan > /tmp/plan.json
+      jq '[.resource_changes[]?.change.actions] | {
+        create: map(select(index("create"))) | length,
+        update: map(select(index("update"))) | length,
+        delete: map(select(index("delete"))) | length}' /tmp/plan.json > "$TF_ROOT/plan-report.json"
+      bash ci/plan-guard.sh "$TF_ROOT" || [ "$ALLOW_CRITICAL_CHANGES" = "true" ]
+  artifacts:
+    when: always
+    access: developer
+    expire_in: 7 days
+    paths: ["$TF_ROOT/tfplan", "$TF_ROOT/plan.txt", "$TF_ROOT/.terraform.lock.hcl"]
+    reports:
+      terraform: $TF_ROOT/plan-report.json
+
+# Applies the plan file of the same pipeline. Terraform rejects it if the state has changed since.
+.tf_apply:
+  extends: .tf_aws
+  stage: deploy
+  retry: 0
+  environment:
+    name: $TF_NAME
+  script:
+    - terraform -chdir="$TF_ROOT" apply -lock-timeout=5m tfplan

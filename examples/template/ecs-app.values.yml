@@ -1,0 +1,153 @@
+# TEMPLATE for modules/ecs-app (root: examples/infra/ecs, schema: modules/ecs-app-values).
+# One ECS service on Fargate behind an ALB, in the VPC of a network root (read from its state).
+# New service: copy examples/infra/ecs/ (main.tf, docker/) to examples/infra/<service>/, put this file
+# there as values.yml, edit, then ../backend.sh && terraform init && terraform plan.
+# Legend: every key below is part of the schema. A key that is missing, or one that is not here
+# (typo), fails `terraform plan`. "required" = null is not accepted, fill it in. Values shown are
+# production defaults; <...> placeholders must be replaced.
+#
+# Containers: each entry under containers is merged over item_defaults.container, so it only sets
+# what differs. Keys whose template value is null and marked required (image, user) must be set by
+# every container. Add a container = add an entry (and docker/<repo>/ when its image is ecr/<repo>:<tag>).
+# YAML 1.1: quote account IDs, user ids ("1000:1000") and yes/no/on/off/y/n when they are strings.
+# Never put secret values here (secrets: NAME -> Secrets Manager / SSM parameter ARN).
+
+project: myproject             # required; same as the network
+environment: production        # required; dev | staging | production
+owner: platform-team           # required
+region: ap-southeast-1         # required
+aws_account_id: "123456789012" # required; quoted 12-digit string
+
+# Remote state of THIS root in S3, locked in S3 (use_lockfile). ../backend.sh renders it into backend.tf.
+backend:
+  bucket: myproject-tfstate-123456789012
+  key: ecs/<service>/production/terraform.tfstate # must end in .tfstate; one key per service
+  region: ap-southeast-1
+  encrypt: true                  # must be true
+  use_lockfile: true             # must be true
+
+# Where Terraform connects (provider, S3 backend and the network state alike).
+provider:
+  endpoint: null                # null: real AWS. https://127.0.0.1:9297 only for the local emulator (never in CI)
+  profile: null                 # null: credentials from the environment (CI: GitLab OIDC role)
+  shared_config_files: null
+  shared_credentials_files: null
+  custom_ca_bundle: null
+
+# The VPC platform this service runs in: state of examples/infra/network (read only).
+network:
+  state_bucket: myproject-tfstate-123456789012
+  state_key: network/production/terraform.tfstate # backend.key of the network root
+  # Network security groups the tasks join, besides their own (ALB -> 8080 only).
+  # app: egress 5432 to the database group, and the vpce group admits 443 only from app, so the
+  # tasks reach ECR, Logs, KMS, STS and SSM through the interface endpoints.
+  task_security_groups: [app]   # keys of the network security_groups; unknown key fails the plan
+
+global:
+  cost_center: engineering
+  data_classification: internal # public | internal | confidential | restricted
+  repository: null               # Repository tag; null omits it
+  tags: {}                       # extra tags; standard tag keys cannot be overridden
+  log_retention_days: 365        # container, FireLens and ECS Exec log groups
+  permissions_boundary_arn: null # attached to the task and execution roles when set
+
+naming:
+  environment_short: prod
+
+kms: # one CMK for the service's log groups and the Fargate ephemeral storage
+  deletion_window_in_days: 30
+  rotation_period_in_days: 365
+  multi_region: false
+  key_administrators: [] # role ARNs; empty: the account root administers the key
+
+cluster:
+  name: apps                    # cluster <prefix>-apps-ecs
+  container_insights: enhanced  # disabled | enabled | enhanced
+  fargate_weight: 1
+  fargate_spot_weight: 0        # production: on-demand only (Spot can be reclaimed with 2 min notice)
+  fargate_base: 3               # tasks always on on-demand FARGATE
+
+alb:
+  internal: false               # internet-facing: HTTPS mandatory, HTTP :80 only redirects
+  # ACM certificate of the public hostname; required when internal is false.
+  certificate_arn: arn:aws:acm:ap-southeast-1:123456789012:certificate/<certificate-id>
+  ingress_cidr_blocks: [0.0.0.0/0]
+  ssl_policy: ELBSecurityPolicy-TLS13-1-2-Res-2021-06
+  idle_timeout: 60
+  deletion_protection: true
+  access_logs_bucket: null      # S3 bucket with the ELB log delivery policy; null disables
+  web_acl_arn: null             # WAFv2 web ACL; null skips the association
+  path_patterns: ["/*"]
+  deregistration_delay: 30
+  health_check:                 # through nginx to nodejs: a task is healthy only if both answer
+    path: /health
+    matcher: "200"
+    interval: 15
+    timeout: 5
+    healthy_threshold: 2
+    unhealthy_threshold: 3
+
+service:
+  name: web                     # <prefix>-web-ecs (service), -task, -alb
+  ingress_container: nginx      # required, a key of containers; the container the ALB forwards to (needs container_port)
+  cpu: 1024                     # task size, shared by the three containers
+  memory: 2048
+  cpu_architecture: X86_64      # X86_64 | ARM64 (all three images are multi-arch)
+  desired_count: 3              # one task per AZ
+  min_capacity: 3
+  max_capacity: 9
+  health_check_grace_period_seconds: 60
+  enable_execute_command: false # ECS Exec (shell into tasks); audit-logged and KMS-encrypted when on
+  task_role_policy_arns: {}     # name: policy ARN, AWS permissions of the application
+
+# Private image registry of this service. An image written ecr/<repo>:<tag> runs from the ECR
+# repository <prefix>-<service.name>-<repo>-ecr (created here), built from docker/<repo>/ next to this
+# file: docker/build.sh <tag> --push builds, scans with trivy and pushes it. Tags are IMMUTABLE:
+# a new build gets a new tag, then the tag here changes (rolling deploy).
+ecr:
+  force_delete: false           # true lets terraform destroy a repository that still holds images
+  untagged_expiry_days: 14
+  keep_tagged_images: 100
+  read_write_access_arns: []    # CI role ARNs allowed to push; the task execution role pulls via IAM
+
+containers:
+  # 1. Reverse proxy, the only container reachable from the ALB.
+  nginx:
+    image: ecr/nginx:1.0.0      # docker/nginx: Alpine nginx, nginx.conf baked in, listens on 8080, uid 101
+    container_port: 8080
+    user: "101:101"
+    writable_paths: [/tmp]      # pid file and temp dirs; the root fs stays read-only
+    health_check_command: [CMD-SHELL, "wget -q -O /dev/null http://127.0.0.1:8080/nginx-health || exit 1"]
+    depends_on:
+      nodejs: HEALTHY           # no traffic to nginx before the app answers
+
+  # 2. Application. Listens on 127.0.0.1 only: reachable from nginx, not from the VPC.
+  nodejs:
+    image: ecr/nodejs:1.0.0     # docker/nodejs: app in src/, npm removed from the runtime image
+    container_port: null        # no port mapping: nothing outside the task connects to it
+    memory_reservation: 1024
+    user: "1000:1000"           # the image's node user
+    environment:
+      NODE_ENV: production
+    health_check_command: [CMD, node, -e, "require('http').get('http://127.0.0.1:3000/health', r => process.exit(r.statusCode === 200 ? 0 : 1)).on('error', () => process.exit(1))"]
+
+# 3. Fluent Bit as the FireLens log router (container log-router). ECS generates its config and
+# socket; it forwards nginx and nodejs logs to CloudWatch. null: each container logs on its own.
+log_router:
+  image: ecr/fluent-bit:1.0.0   # docker/fluent-bit: built from v5.2.1 source on Alpine
+  memory_reservation: 64
+
+item_defaults:
+  container: # template of every entry under containers
+    image: null                 # required: ecr/<repo>:<tag> (docker/<repo>/) or a pinned public image
+    container_port: null
+    memory_reservation: null    # MiB guaranteed to the container inside the task
+    command: null
+    environment: {}
+    secrets: {}                 # NAME: Secrets Manager or SSM parameter ARN
+    essential: true             # the task stops when an essential container stops
+    user: null                  # required; uid[:gid], root is rejected
+    readonly_root_filesystem: true
+    writable_paths: []          # paths on an ephemeral task volume, e.g. [/tmp]
+    health_check_command: null
+    depends_on: {}              # container: START | HEALTHY | COMPLETE | SUCCESS

@@ -1,0 +1,132 @@
+# nginx behind a public ALB on ECS Fargate. EVERY value of this deployment lives in this file;
+# the Terraform modules (pulled by git ref, see main.tf) hold logic only.
+#
+# Traffic: client -> ALB :80 (301 to HTTPS) -> ALB :443 (TLS 1.3 policy) -> target group (ip)
+#          -> ECS service dev-nginxdemo-web-ecs -> container nginx-unprivileged :8080 (uid 101, read-only rootfs)
+#
+# Components: VPC (2 public + 2 private subnets, 1 NAT), security groups, ALB, target group,
+# ECS cluster + task definition + service (autoscaling), IAM task/execution roles, ECR.
+# Anything not written here (KMS, EKS, RDS, S3, Lambda, EC2, alarms...) is off: a section left out
+# is disabled and a collection left out is empty.
+#
+# Resolution, last wins: the top level of this file, then environments.<env>.
+# YAML 1.1: quote versions and yes/no/on/off/y/n when they are strings.
+
+project: nginxdemo
+owner: platform-team
+region: ap-southeast-1
+
+global:
+  cost_center: engineering
+  data_classification: internal # public | internal | confidential | restricted
+  repository: null              # Repository tag; null omits it
+  tags: {}                      # extra tags; standard tag keys cannot be overridden
+  permissions_boundary_arn: null
+  log_retention_days: 30        # container log group retention
+  deletion_protection: false    # ALB deletion protection
+  force_destroy: false          # ECR force_delete
+
+naming:
+  environment_short:
+    dev: dev
+
+vpc:
+  enabled: true
+  cidr: 10.0.0.0/16
+  az_count: 2                   # 2 public (ALB, NAT) + 2 private (tasks) subnets
+  create_database_subnets: false
+  create_intra_subnets: false
+  enable_nat_gateway: true      # tasks pull images and reach AWS APIs through NAT
+  single_nat_gateway: true
+  one_nat_gateway_per_az: false
+  enable_flow_log: false
+  flow_log_max_aggregation_interval: 60
+
+alb:
+  enabled: true
+  internal: false               # internet-facing entry point: TLS is mandatory
+  certificate_arn: null         # set per environment
+  ingress_cidr_blocks: [0.0.0.0/0]
+  ssl_policy: ELBSecurityPolicy-TLS13-1-2-Res-2021-06
+  create_default_listeners: true # HTTP :80 -> 301 HTTPS, HTTPS :443 -> service rules
+  idle_timeout: 60
+  access_logs_bucket: null
+  web_acl_arn: null
+
+ecs:
+  enabled: true
+  container_insights: enabled   # disabled | enabled | enhanced
+  fargate_weight: 1
+  fargate_spot_weight: 4
+  fargate_base: 1
+
+item_defaults:
+  ecs_service: # ecs_services (task definition + service + ALB exposure)
+    image: null                  # required; pinned tag
+    container_port: 8080
+    cpu: 256
+    memory: 512
+    cpu_architecture: X86_64
+    command: null
+    environment: {}
+    secrets: {}                  # NAME: Secrets Manager or SSM parameter ARN
+    health_check_command: null
+    readonly_root_filesystem: true
+    writable_paths: []           # paths on an ephemeral task volume, e.g. [/tmp]
+    user: "1000:1000"
+    enable_execute_command: false
+    task_role_policy_arns: {}
+    desired_count: 1
+    min_capacity: 1
+    max_capacity: 2
+    health_check_grace_period_seconds: 60
+    security_group_keys: []
+    allowed_security_group_keys: []
+    expose_via_alb: false
+    alb_path_patterns: ["/*"]
+    alb_host_headers: null
+    alb_priority: null           # null: 100 + 10 * position in sorted service keys
+    deregistration_delay: 30
+    health_check_path: /health
+    health_check_matcher: 200-399
+    health_check_interval: 30
+    health_check_timeout: 5
+    healthy_threshold: 3
+    unhealthy_threshold: 3
+
+  ecr_repository: # ecr_repositories
+    untagged_expiry_days: 14
+    keep_tagged_images: 100
+    read_access_arns: []
+    read_write_access_arns: []
+
+environments:
+  dev:
+    aws_account_id: "111111111111" # replace with the dev account ID
+    global:
+      force_destroy: true
+    vpc:
+      cidr: 10.40.0.0/16
+    alb:
+      # Replace with the ACM certificate for the public hostname.
+      certificate_arn: arn:aws:acm:ap-southeast-1:111111111111:certificate/00000000-0000-0000-0000-000000000000
+
+    ecs_services:
+      web:
+        # Official unprivileged build: runs as uid 101 and listens on 8080, no root needed.
+        image: nginxinc/nginx-unprivileged:1.30.6-alpine
+        user: "101:101"
+        writable_paths: [/tmp]  # nginx-unprivileged keeps its pid file and temp dirs in /tmp
+        health_check_command: [CMD-SHELL, "wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1"]
+        environment:
+          APP_ENV: dev
+        expose_via_alb: true
+        health_check_path: /
+        desired_count: 2
+        min_capacity: 2
+        max_capacity: 4
+
+    # Private registry for the application image (IMMUTABLE tags, scan on push, lifecycle).
+    # CI pushes here; then set ecs_services.web.image to <account>.dkr.ecr.<region>.amazonaws.com/dev-nginxdemo-web-ecr:<tag>.
+    ecr_repositories:
+      web: {}

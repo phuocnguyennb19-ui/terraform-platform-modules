@@ -1,0 +1,28 @@
+# VPC: network of the environment.
+# One subnet per AZ in every tier. Created along with the VPC and named after it:
+#   dev-corenet-igw, dev-corenet-<1a>-nat, dev-corenet-nat-<1a>-eip, dev-corenet-<tier>-rtb,
+#   dev-corenet-database-subnet-group, dev-corenet-default-sg|nacl|rtb
+vpc:
+  enabled: true
+  name: dev-corenet-vpc
+  cidr: 10.10.0.0/16
+  subnets:
+    private:                    # ECS tasks; egress through NAT
+      dev-corenet-private-1a-subnet: { az: ap-southeast-1a, cidr: 10.10.0.0/20 }
+      dev-corenet-private-1b-subnet: { az: ap-southeast-1b, cidr: 10.10.16.0/20 }
+    public:                     # NAT gateway, internet-facing ALB
+      dev-corenet-public-1a-subnet: { az: ap-southeast-1a, cidr: 10.10.48.0/24 }
+      dev-corenet-public-1b-subnet: { az: ap-southeast-1b, cidr: 10.10.49.0/24 }
+    database:                   # RDS; no internet route
+      dev-corenet-database-1a-subnet: { az: ap-southeast-1a, cidr: 10.10.64.0/24 }
+      dev-corenet-database-1b-subnet: { az: ap-southeast-1b, cidr: 10.10.65.0/24 }
+    intra:                      # EKS control plane, if it is added later
+      dev-corenet-intra-1a-subnet: { az: ap-southeast-1a, cidr: 10.10.80.0/24 }
+      dev-corenet-intra-1b-subnet: { az: ap-southeast-1b, cidr: 10.10.81.0/24 }
+  create_database_subnets: true
+  create_intra_subnets: true
+  enable_nat_gateway: true
+  single_nat_gateway: true      # one NAT for all AZs: cheaper, not highly available
+  one_nat_gateway_per_az: false
+  enable_flow_log: true
+  flow_log_max_aggregation_interval: 60

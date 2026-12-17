@@ -1,0 +1,8 @@
+# ECS: cluster shared by every application of the environment.
+ecs:
+  enabled: true
+  name: stg-corenet-ecs
+  container_insights: enabled   # disabled | enabled | enhanced
+  fargate_weight: 1
+  fargate_spot_weight: 1
+  fargate_base: 1

@@ -1,0 +1,28 @@
+# VPC: network of the environment.
+# One subnet per AZ in every tier. Created along with the VPC and named after it:
+#   stg-corenet-igw, stg-corenet-<1a>-nat, stg-corenet-nat-<1a>-eip, stg-corenet-<tier>-rtb,
+#   stg-corenet-database-subnet-group, stg-corenet-default-sg|nacl|rtb
+vpc:
+  enabled: true
+  name: stg-corenet-vpc
+  cidr: 10.20.0.0/16
+  subnets:
+    private:                    # ECS tasks; egress through NAT
+      stg-corenet-private-1a-subnet: { az: ap-southeast-1a, cidr: 10.20.0.0/20 }
+      stg-corenet-private-1b-subnet: { az: ap-southeast-1b, cidr: 10.20.16.0/20 }
+    public:                     # NAT gateway, internet-facing ALB
+      stg-corenet-public-1a-subnet: { az: ap-southeast-1a, cidr: 10.20.48.0/24 }
+      stg-corenet-public-1b-subnet: { az: ap-southeast-1b, cidr: 10.20.49.0/24 }
+    database:                   # RDS; no internet route
+      stg-corenet-database-1a-subnet: { az: ap-southeast-1a, cidr: 10.20.64.0/24 }
+      stg-corenet-database-1b-subnet: { az: ap-southeast-1b, cidr: 10.20.65.0/24 }
+    intra:                      # EKS control plane, if it is added later
+      stg-corenet-intra-1a-subnet: { az: ap-southeast-1a, cidr: 10.20.80.0/24 }
+      stg-corenet-intra-1b-subnet: { az: ap-southeast-1b, cidr: 10.20.81.0/24 }
+  create_database_subnets: true
+  create_intra_subnets: true
+  enable_nat_gateway: true
+  single_nat_gateway: true      # one NAT for all AZs: cheaper, not highly available
+  one_nat_gateway_per_az: false
+  enable_flow_log: true
+  flow_log_max_aggregation_interval: 60
